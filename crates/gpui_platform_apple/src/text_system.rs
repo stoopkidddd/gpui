@@ -362,7 +362,7 @@ impl PlatformTextSystem for AppleTextSystem {
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        self.draw_glyph(params, raster_bounds)
+        self.draw_glyph(params, raster_bounds, font_smoothing_allowed_by_user())
     }
 
     fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
@@ -420,6 +420,11 @@ fn font_smoothing_allowed_by_user() -> bool {
         // Only an explicit value of `0` means that font smoothing is disabled.
         number.to_i64() != Some(0)
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn font_smoothing_allowed_by_user() -> bool {
+    true
 }
 
 /// Whether a font reports every trait that `FontKitFont::properties` unwraps as a number.
@@ -654,6 +659,7 @@ impl AppleTextSystem {
         &self,
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
+        smooth_fonts: bool,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
         if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
             anyhow::bail!("glyph bounds are empty");
@@ -715,10 +721,10 @@ impl AppleTextSystem {
             cx.set_allows_font_subpixel_quantization(false);
             cx.set_should_subpixel_quantize_fonts(false);
 
-            if cfg!(target_os = "macos") && params.dilation > 0 {
-                let luminance = params.dilation as f64 * 0.25;
-                cx.set_should_smooth_fonts(true);
-                cx.set_gray_fill_color(luminance, 1.0);
+            if cfg!(target_os = "macos") {
+                // Smoothing is on by default and thickens glyphs even at dilation 0.
+                cx.set_should_smooth_fonts(smooth_fonts);
+                cx.set_gray_fill_color(params.dilation as f64 * 0.25, 1.0);
             } else {
                 cx.set_gray_fill_color(0.0, 1.0);
             }
@@ -1430,6 +1436,36 @@ mod tests {
                 }
                 assert!(padded == wide_bitmap, "{label}: clipped or shifted glyph");
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_glyphs_are_not_thickened_when_font_smoothing_is_off() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for scale_factor in [1., 2.] {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: fonts.glyph_for_char(font_id, 'n').unwrap(),
+                font_size: px(13.),
+                subpixel_variant: point(0, 0),
+                scale_factor,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+            let ink = |smooth_fonts| {
+                let (_, alpha) = fonts.draw_glyph(&params, bounds, smooth_fonts).unwrap();
+                alpha.into_iter().map(u32::from).sum::<u32>() as f32
+            };
+            let (off, on) = (ink(false), ink(true));
+            // Dark text also has dilation 0, and native apps thicken it while smoothing is on.
+            assert!(
+                off * 1.05 < on,
+                "at {scale_factor}x: ink {off} off, {on} on"
+            );
         }
     }
 }
